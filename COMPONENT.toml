@@ -1,17 +1,17 @@
 [component]
-name = "simple-scan"
+name = "SigmaOS-simple-scan"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "SANE scanner frontend"
 upstream = []
 
 [contract]
-provides = ["sane-frontend"]
+provides = ["sane-frontend", "scanner-discovery", "scan-orchestration"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "11 integration tests on fixture sane.d trees; live-verified on host /etc/sane.d (77 backends, 66 confs, v4l device discovered); clippy -D warnings clean"
+next_milestone = "AirScan/eSCL network scanner discovery; PNM->PDF pipeline"

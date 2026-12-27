@@ -1,445 +1,590 @@
-//! simple-scan — SANE scanner frontend
+//! SigmaOS-simple-scan — SANE scanner frontend engine.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! SANE (Scanner Access Now Easy) discovery and orchestration without a GUI:
+//! parses `/etc/sane.d/dll.conf` + `dll.d/` snippets for enabled backends,
+//! reads per-backend `.conf` files for declared devices/options, detects
+//! local USB scanners via sysfs, lists network backend config, validates
+//! configuration, and shells out to `scanimage` for actual scanning.
+//!
+//! `SIGMAOS_SANE_ETC` overrides the sane config root (default `/etc/sane.d`)
+//! for testing against fixture trees.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Errors raised by the scanner frontend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanError {
+    /// I/O failure.
+    Io(String),
+    /// `scanimage` binary missing.
+    NoScanimage,
+    /// `scanimage` exited non-zero.
+    ScanFailed {
+        /// Exit status.
+        code: i32,
+        /// stderr tail.
+        stderr: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// Device not found in any backend config or device list.
+    UnknownDevice(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScanError::Io(m) => write!(f, "io: {m}"),
+            ScanError::NoScanimage => write!(f, "scanimage not found on PATH"),
+            ScanError::ScanFailed { code, stderr } => {
+                write!(f, "scanimage failed ({code}): {stderr}")
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            ScanError::UnknownDevice(d) => write!(f, "unknown device: {d}"),
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
+}
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+impl std::error::Error for ScanError {}
+
+/// Root of sane config (`/etc/sane.d` or `SIGMAOS_SANE_ETC`).
+pub fn sane_etc() -> PathBuf {
+    std::env::var_os("SIGMAOS_SANE_ETC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/sane.d"))
+}
+
+/// An enabled SANE backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backend {
+    /// Backend name (e.g. `net`, `airscan`, `pixma`).
+    pub name: String,
+    /// Source: `dll.conf` or `dll.d/<file>`.
+    pub source: String,
+}
+
+/// A device line parsed from a backend `.conf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEntry {
+    /// Backend that declared it.
+    pub backend: String,
+    /// Device URI as written in config (e.g. `pixma:04a9163b_210_1`).
+    pub uri: String,
+}
+
+/// A discovered scanner device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scanner {
+    /// `backend:device` URI.
+    pub uri: String,
+    /// Backend name.
+    pub backend: String,
+    /// Device identifier within backend.
+    pub device: String,
+    /// Origin: `config`, `scanimage`, or `usb`.
+    pub origin: String,
+}
+
+// ── config parsing ────────────────────────────────────────────────────────
+
+/// Parse `dll.conf` (+ optional `dll.d/*.conf` snippets) into enabled backends.
+/// Lines that are comments/blank are skipped; `net` is a normal backend name.
+pub fn enabled_backends(etc: &Path) -> Result<Vec<Backend>, ScanError> {
+    let mut out = Vec::new();
+    let dll = etc.join("dll.conf");
+    if dll.exists() {
+        for line in read_lines(&dll)? {
+            if let Some(name) = clean_line(&line) {
+                out.push(Backend {
+                    name,
+                    source: "dll.conf".into(),
+                });
             }
         }
-        Ok(())
     }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+    let dll_d = etc.join("dll.d");
+    if dll_d.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(&dll_d)
+            .map_err(|e| ScanError::Io(format!("{}: {e}", dll_d.display())))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "conf").unwrap_or(false))
+            .collect();
+        entries.sort();
+        for p in entries {
+            // snippet files typically contain a single backend name
+            for line in read_lines(&p)? {
+                if let Some(name) = clean_line(&line) {
+                    out.push(Backend {
+                        name,
+                        source: p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                    });
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
     }
+    // dedupe by name keeping first source
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|b| seen.insert(b.name.clone()));
+    Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn read_lines(p: &Path) -> Result<Vec<String>, ScanError> {
+    fs::read_to_string(p)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .map_err(|e| ScanError::Io(format!("{}: {e}", p.display())))
+}
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+/// Strip comments and whitespace; returns Some(token) for config lines.
+fn clean_line(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
     }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    // dll.conf lines may have trailing comments: "backend # note"
+    let first = t.split_whitespace().next()?;
+    if first.starts_with('#') {
+        return None;
     }
+    Some(first.to_string())
+}
 
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
+/// Parse a backend `.conf` file: returns (device_uris, option_count, issues).
+/// SANE conf format: `#` comments, `key value` pairs, device lines are
+/// backend-specific — we treat non-option lines containing `:` or `/` as
+/// device URIs, and everything else as options.
+pub fn parse_backend_conf(path: &Path) -> (Vec<String>, usize, Vec<String>) {
+    let mut devices = Vec::new();
+    let mut options = 0usize;
+    let issues: Vec<String> = Vec::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return (devices, options, issues);
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
         }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
+        // strip trailing comment (naive but matches sane conf style)
+        let content = line.split('#').next().unwrap_or("").trim();
+        if content.is_empty() {
+            continue;
+        }
+        let mut parts = content.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        // known option keys across backends
+        if matches!(
+            key,
+            "option"
+                | "device"
+                | "bus"
+                | "port"
+                | "ip"
+                | "hostname"
+                | "net"
+                | "local"
+                | "usb"
+                | "scsi"
+        ) {
+            options += 1;
+            continue;
+        }
+        // lines like "backend:device" or paths are device URIs
+        if content.contains(':') || content.starts_with('/') || content.contains("@") {
+            devices.push(content.to_string());
+        } else if parts.next().is_some() {
+            // key value option not in known list — count as option
+            options += 1;
+        } else {
+            // bare token — likely a device name
+            devices.push(content.to_string());
         }
     }
+    (devices, options, issues)
+}
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
+/// List device URIs declared across all enabled backend confs.
+pub fn config_devices(etc: &Path) -> Result<Vec<DeviceEntry>, ScanError> {
+    let backends = enabled_backends(etc)?;
+    let mut out = Vec::new();
+    for b in backends {
+        let conf = etc.join(format!("{}.conf", b.name));
+        if !conf.exists() {
+            continue;
+        }
+        let (devices, _, _) = parse_backend_conf(&conf);
+        for d in devices {
+            // normalize: prefix bare names with backend
+            let uri = if d.contains(':') {
+                d
+            } else {
+                format!("{}:{}", b.name, d)
+            };
+            out.push(DeviceEntry {
+                backend: b.name.clone(),
+                uri,
+            });
+        }
+    }
+    Ok(out)
+}
+
+// ── USB detection ─────────────────────────────────────────────────────────
+
+/// Well-known USB scanner VID:PID -> name hints (small built-in table;
+/// extend via /usr/share/sane/ or pci.ids-style files later).
+const USB_SCANNER_HINTS: &[(&str, &str, &str)] = &[
+    ("04a9", "172c", "Canon"),
+    ("04b8", "*", "Seiko Epson"),
+    ("03f0", "*", "HP"),
+    ("138a", "*", "Lexmark"),
+    ("04da", "*", "Panasonic"),
+    ("055f", "*", "Canon (older)"),
+    ("040b", "*", "General Imaging"),
+    ("06bd", "*", "Primax"),
+];
+
+/// Public view of the built-in USB vendor hint table.
+pub fn usb_scanner_hints() -> &'static [(&'static str, &'static str, &'static str)] {
+    USB_SCANNER_HINTS
+}
+
+/// Scan `/sys/bus/usb/devices` for devices matching known scanner VIDs.
+/// Returns (vid, pid, name_hint, sysfs_path).
+pub fn usb_scanners() -> Vec<(String, String, String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(vid) = fs::read_to_string(p.join("idVendor")) else {
+            continue;
+        };
+        let Ok(pid) = fs::read_to_string(p.join("idProduct")) else {
+            continue;
+        };
+        let vid = vid.trim().to_lowercase();
+        let pid = pid.trim().to_lowercase();
+        let vid = vid.trim_start_matches("0x").to_string();
+        let pid = pid.trim_start_matches("0x").to_string();
+        for (hvid, hpid, name) in USB_SCANNER_HINTS {
+            let vid_ok = vid == hvid.trim_start_matches("0x");
+            let pid_ok = *hpid == "*" || pid == hpid.trim_start_matches("0x");
+            if vid_ok && pid_ok {
+                let product = fs::read_to_string(p.join("product"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                out.push((vid.clone(), pid.clone(), format!("{name} {product}"), p));
+                break;
             }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
         }
     }
+    out.sort();
+    out
+}
 
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
+// ── device list ───────────────────────────────────────────────────────────
 
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+/// Locate `scanimage` on PATH.
+pub fn find_scanimage() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join("scanimage");
+        if cand.is_file() {
+            return Some(cand);
+        }
     }
+    None
+}
 
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+/// Run `scanimage --list-devices`; returns parsed `backend:device` URIs.
+/// Lines look like `device `pixma:04a9163b_210_1' is a Canon...`.
+pub fn scanimage_devices() -> Result<Vec<String>, ScanError> {
+    let bin = find_scanimage().ok_or(ScanError::NoScanimage)?;
+    let out = Command::new(&bin)
+        .arg("--list-devices")
+        .output()
+        .map_err(|e| ScanError::Io(format!("scanimage: {e}")))?;
+    if !out.status.success() {
+        return Err(ScanError::ScanFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(400)
+                .collect(),
+        });
     }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut devs = Vec::new();
+    for line in text.lines() {
+        // `device `URI' is a ...` or bare `backend:dev` lines
+        if let Some(start) = line.find('`') {
+            if let Some(end) = line[start + 1..].find('\'') {
+                devs.push(line[start + 1..start + 1 + end].to_string());
+                continue;
+            }
+        }
+        let t = line.trim();
+        if t.contains(':') && !t.starts_with('#') {
+            devs.push(t.split_whitespace().next().unwrap_or("").to_string());
+        }
     }
+    Ok(devs)
+}
 
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
+/// Full device inventory: scanimage-authoritative list merged with config
+/// declarations and USB hints.
+pub fn devices() -> Result<Vec<Scanner>, ScanError> {
+    let etc = sane_etc();
+    let mut out: Vec<Scanner> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
 
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    // 1. scanimage --list-devices (authoritative when sane libs installed)
+    if let Ok(devs) = scanimage_devices() {
+        for uri in devs {
+            if uri.is_empty() {
+                continue;
+            }
+            let (backend, device) = uri.split_once(':').unwrap_or((uri.as_str(), ""));
+            let backend = backend.to_string();
+            let device = device.to_string();
+            seen.insert(uri.clone());
+            out.push(Scanner {
+                uri,
+                backend,
+                device,
+                origin: "scanimage".into(),
+            });
+        }
     }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
+    // 2. config-declared devices
+    if let Ok(entries) = config_devices(&etc) {
+        for e in entries {
+            if seen.insert(e.uri.clone()) {
+                let device = e.uri.split_once(':').map(|x| x.1).unwrap_or("").to_string();
+                out.push(Scanner {
+                    uri: e.uri,
+                    backend: e.backend,
+                    device,
+                    origin: "config".into(),
+                });
+            }
+        }
     }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    // 3. USB hints not already covered
+    for (vid, pid, hint, _path) in usb_scanners() {
+        let uri = format!("usb:{vid}:{pid}");
+        if seen.insert(uri.clone()) {
+            out.push(Scanner {
+                uri,
+                backend: "usb".into(),
+                device: format!("{vid}:{pid} {hint}"),
+                origin: "usb".into(),
+            });
+        }
     }
+    Ok(out)
+}
+
+// ── status / doctor / config check ────────────────────────────────────────
+
+/// Environment status report.
+pub fn status() -> String {
+    let etc = sane_etc();
+    let dll = etc.join("dll.conf");
+    let backends = enabled_backends(&etc).map(|b| b.len()).unwrap_or(0);
+    let scanimage = find_scanimage().is_some();
+    let usb = usb_scanners().len();
+    format!(
+        "sane_etc:   {}\ndll.conf:   {}\nbackends:   {}\nscanimage:  {}\nusb hints:  {}",
+        etc.display(),
+        if dll.exists() { "present" } else { "missing" },
+        backends,
+        if scanimage { "found" } else { "missing" },
+        usb,
+    )
+}
+
+/// Configuration validation against an explicit config root.
+pub fn config_check_at(etc: &Path) -> (usize, Vec<String>) {
+    let mut problems = Vec::new();
+    let backends = match enabled_backends(etc) {
+        Ok(b) => b,
+        Err(e) => {
+            problems.push(format!("dll.conf: {e}"));
+            return (0, problems);
+        }
+    };
+    if backends.is_empty() {
+        problems.push("dll.conf: no backends enabled".into());
+    }
+    let mut checked = 0usize;
+    for b in &backends {
+        let conf = etc.join(format!("{}.conf", b.name));
+        if conf.exists() {
+            checked += 1;
+            let (_, _, issues) = parse_backend_conf(&conf);
+            for i in issues {
+                problems.push(format!("{}: {i}", conf.display()));
+            }
+        }
+        // 'net' backend uses sane-net.conf
+        if b.name == "net" {
+            let netconf = etc.join("sane-net.conf");
+            if netconf.exists() {
+                checked += 1;
+            }
+        }
+    }
+    (checked, problems)
+}
+
+/// Configuration validation against the active sane config root.
+pub fn config_check() -> (usize, Vec<String>) {
+    config_check_at(&sane_etc())
+}
+
+/// Doctor: actionable diagnostics.
+pub fn doctor() -> Vec<String> {
+    let mut out = Vec::new();
+    let etc = sane_etc();
+    if !etc.is_dir() {
+        out.push(format!("{}: sane config dir missing", etc.display()));
+        return out;
+    }
+    if !etc.join("dll.conf").exists() {
+        out.push("dll.conf missing — no backends can load".into());
+    }
+    match find_scanimage() {
+        Some(p) => out.push(format!("scanimage: {}", p.display())),
+        None => out.push("scanimage not on PATH — install sane-utils".into()),
+    }
+    let (checked, problems) = config_check();
+    out.push(format!("backend confs parsed: {checked}"));
+    for p in problems {
+        out.push(format!("problem: {p}"));
+    }
+    let usb = usb_scanners();
+    if usb.is_empty() {
+        out.push("no USB scanner hints detected (may still work via network/backend)".into());
+    } else {
+        for (vid, pid, hint, _) in usb {
+            out.push(format!("usb scanner candidate: {hint} ({vid}:{pid})"));
+        }
+    }
+    out
+}
+
+// ── scan orchestration ────────────────────────────────────────────────────
+
+/// Options for a scan job.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOpts {
+    /// Output file path.
+    pub output: PathBuf,
+    /// Resolution in DPI.
+    pub resolution: Option<u32>,
+    /// Scan mode (e.g. `Color`, `Gray`, `Lineart`).
+    pub mode: Option<String>,
+    /// Scan source (ADF/flatbed) where supported.
+    pub source: Option<String>,
+    /// Extra raw scanimage args appended verbatim.
+    pub extra_args: Vec<String>,
+}
+
+/// Validate that `device` is known (in devices() or config).
+pub fn known_device(device: &str) -> bool {
+    devices()
+        .map(|ds| ds.iter().any(|s| s.uri == device))
+        .unwrap_or(false)
+        || config_devices(&sane_etc())
+            .map(|es| es.iter().any(|e| e.uri == device))
+            .unwrap_or(false)
+}
+
+/// Run a scan via `scanimage`. Returns the output path on success.
+pub fn scan(device: &str, opts: &ScanOpts) -> Result<PathBuf, ScanError> {
+    let bin = find_scanimage().ok_or(ScanError::NoScanimage)?;
+    if !known_device(device) {
+        return Err(ScanError::UnknownDevice(device.to_string()));
+    }
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--device").arg(device);
+    if let Some(r) = opts.resolution {
+        cmd.arg("--resolution").arg(r.to_string());
+    }
+    if let Some(m) = &opts.mode {
+        cmd.arg("--mode").arg(m);
+    }
+    if let Some(s) = &opts.source {
+        cmd.arg("--source").arg(s);
+    }
+    for a in &opts.extra_args {
+        cmd.arg(a);
+    }
+    cmd.arg(&opts.output);
+    let out = cmd
+        .output()
+        .map_err(|e| ScanError::Io(format!("scanimage: {e}")))?;
+    if !out.status.success() {
+        return Err(ScanError::ScanFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(400)
+                .collect(),
+        });
+    }
+    Ok(opts.output.clone())
+}
+
+/// Options advertised for a device via `scanimage --help-device` (best effort).
+pub fn device_options(device: &str) -> Result<BTreeMap<String, Vec<String>>, ScanError> {
+    let bin = find_scanimage().ok_or(ScanError::NoScanimage)?;
+    let out = Command::new(&bin)
+        .arg("--help-device")
+        .arg(device)
+        .output()
+        .map_err(|e| ScanError::Io(format!("scanimage: {e}")))?;
+    if !out.status.success() {
+        return Err(ScanError::ScanFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(400)
+                .collect(),
+        });
+    }
+    // parse "Option X: ... Possible values: a b c" loosely
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Option ") {
+            if let Some(colon) = rest.find(':') {
+                let name = rest[..colon].trim().to_string();
+                let vals = rest[colon + 1..]
+                    .split([',', ' ', '\t'])
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.chars()
+                                .next()
+                                .map(|c| c.is_ascii_alphanumeric())
+                                .unwrap_or(false)
+                    })
+                    .map(|s| s.trim_end_matches('.').to_string())
+                    .collect();
+                map.insert(name, vals);
+            }
+        }
+    }
+    Ok(map)
 }

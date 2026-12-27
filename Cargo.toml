@@ -1,18 +1,22 @@
 [package]
-name = "simple_scan"
+name = "sigmaos_simple_scan"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: simple-scan"
-repository = "https://github.com/AaryanSinghChauhan09/simple-scan"
+description = "SANE scanner frontend for SigmaOS — device discovery, config validation, scan orchestration"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-simple-scan"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
+[[bin]]
+name = "sigmaos-simple-scan"
+path = "src/main.rs"
+
 [lib]
-name = "simple_scan_lib"
+name = "sigmaos_simple_scan_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
