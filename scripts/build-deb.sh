@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: SANE scanner frontend for SigmaOS — device discovery, config validation, scan orchestration
- SANE scanner frontend for SigmaOS — device discovery, config validation, scan orchestration
+ SigmaOS component: SANE scanner frontend for SigmaOS — device discovery, config validation, scan orchestration
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
