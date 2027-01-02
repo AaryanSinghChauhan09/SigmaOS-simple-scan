@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SigmaOS-simple-scan — CLI entry point.
 //!
 //! Commands:
