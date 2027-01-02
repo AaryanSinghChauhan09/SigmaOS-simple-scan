@@ -1,0 +1,1 @@
+**SigmaOS-simple-scan** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-simple-scan) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-simple-scan/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
