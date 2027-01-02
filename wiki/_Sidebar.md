@@ -1,6 +1,7 @@
 ## SigmaOS-simple-scan
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-simple-scan — Development Plan
 - [simple-scan_Wiki](simple-scan_Wiki.md) — SigmaOS-simple-scan Component Wiki
 
 ## Fleet
